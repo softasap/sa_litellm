@@ -1,0 +1,31 @@
+---
+# Docker mode: python SDK for community.docker, then the proxy container.
+# The docker ENGINE itself comes from softasap.sa_docker when the consumer
+# wants it - no meta dependency here (source mode needs no docker).
+# NO restart handler: docker_container recreates on env/image changes and
+# litellm file-watches config.yaml, so config edits reload in place.
+
+- name: LITELLM | Install docker python SDK
+  ansible.builtin.package:
+    name: python3-docker
+    state: present
+  become: true
+
+- name: LITELLM | Run litellm container
+  community.docker.docker_container:
+    name: "{{ litellm_container_name }}"
+    image: "{{ litellm_docker_image }}:{{ litellm_docker_tag }}"
+    command: ["--config", "/app/config.yaml"]
+    ports:
+      - "{{ litellm_bind_address }}:{{ litellm_port }}:4000"
+    volumes:
+      - "{{ litellm_config_file }}:/app/config.yaml:ro"
+    env: "{{ {'LITELLM_MASTER_KEY': litellm_master_key} | combine(litellm_env) }}"
+    restart_policy: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c 'import urllib.request; urllib.request.urlopen(\"http://127.0.0.1:4000/health/liveliness\", timeout=5)'"]
+      interval: 30s
+      retries: 3
+      start_period: 40s
+  become: true
+  no_log: true

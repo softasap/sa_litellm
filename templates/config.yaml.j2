@@ -1,0 +1,8 @@
+# Managed by ansible (softasap.sa_litellm) - local edits will be overwritten.
+# No secrets here: the master key is injected via LITELLM_MASTER_KEY env
+# (docker env / systemd EnvironmentFile) and referenced with os.environ/.
+{{ {
+     "model_list": litellm_model_list,
+     "general_settings": litellm_general_settings,
+     "litellm_settings": litellm_litellm_settings,
+   } | to_nice_yaml(indent=2, sort_keys=false) }}

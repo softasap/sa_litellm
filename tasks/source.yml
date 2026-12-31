@@ -1,0 +1,48 @@
+---
+# Source mode: python venv with litellm[proxy] behind a systemd unit.
+# The unit reads the master key (and any litellm_env passthrough) from a
+# root-only EnvironmentFile, so no secret lands in the unit file.
+
+- name: LITELLM | Install python venv support
+  ansible.builtin.package:
+    name:
+      - python3-venv
+      # ansible.builtin.pip imports packaging from the TARGET's system
+      # python — trixie (python3.13) ships without it, noble has it.
+      - python3-packaging
+    state: present
+  become: true
+
+- name: LITELLM | Create litellm virtualenv
+  ansible.builtin.command:
+    cmd: python3 -m venv "{{ litellm_source_venv }}"
+  args:
+    creates: "{{ litellm_source_venv }}/bin/activate"
+  become: true
+
+- name: LITELLM | Install litellm proxy extras
+  ansible.builtin.pip:
+    name: "litellm[proxy]"
+    virtualenv: "{{ litellm_source_venv }}"
+  become: true
+
+- name: LITELLM | Render systemd environment file
+  ansible.builtin.template:
+    src: litellm.env.j2
+    dest: "{{ litellm_config_dir }}/litellm.env"
+    owner: root
+    group: root
+    mode: "0600"
+  become: true
+  no_log: true
+  notify: LITELLM | Restart litellm service
+
+- name: LITELLM | Render systemd unit
+  ansible.builtin.template:
+    src: litellm.service.j2
+    dest: /etc/systemd/system/litellm.service
+    owner: root
+    group: root
+    mode: "0644"
+  become: true
+  notify: LITELLM | Restart litellm service

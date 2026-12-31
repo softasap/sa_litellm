@@ -1,0 +1,12 @@
+---
+# Source mode only: systemd restart. Docker mode has NO restart handler -
+# docker_container recreates on env/image changes and litellm file-watches
+# its config.
+- name: LITELLM | Restart litellm service
+  ansible.builtin.systemd:
+    name: litellm
+    state: restarted
+    enabled: true
+    daemon_reload: true
+  when: litellm_install_mode == 'source'
+  become: true

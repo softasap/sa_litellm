@@ -1,0 +1,50 @@
+---
+# Defaults for the LiteLLM proxy gateway role.
+
+# Installation mode: docker (container from ghcr.io/berriai/litellm, default)
+# or source (python venv + systemd unit).
+litellm_install_mode: docker
+
+litellm_config_dir: /etc/litellm
+# 0644: readable by root-era images (pinned v1.108.35 runs as root) and by
+# the nonroot user (UID 65532) that v1.111.0+ images switch to.
+litellm_config_file: "{{ litellm_config_dir }}/config.yaml"
+
+# Master key. If empty, one is generated once ("sk-" + 48 hex chars) and
+# stored in litellm_master_key_file (0600 root) - the retrieval point for
+# remote clients. If provided, the value is used and mirrored to the file.
+litellm_master_key: ""
+litellm_master_key_file: "{{ litellm_config_dir }}/master_key"
+
+litellm_port: 4000
+# 0.0.0.0 serves the gateway outside the machine; set 127.0.0.1 to keep it local.
+litellm_bind_address: 0.0.0.0
+
+litellm_container_name: litellm
+litellm_docker_image: ghcr.io/berriai/litellm
+# Pinned release: latest stable (LTS) at porting time, 2026-12-30.
+# Evidence: BerriAI/litellm releases list (v1.108.35, prerelease: false) and
+# `docker manifest inspect ghcr.io/berriai/litellm:v1.108.35` (OK).
+# NOTE: -stable suffix tags no longer exist for plain version tags.
+litellm_docker_tag: v1.108.35
+
+# Extra environment passed to BOTH modes (docker container env / systemd
+# EnvironmentFile), e.g. OPENROUTER_API_KEY: sk-or-...
+litellm_env: {}
+
+# First entry of the model list doubles as the molecule acceptance model
+# (openrouter, cheapest reliable paid test model - free models were flaky).
+litellm_model_list:
+  - model_name: openrouter-test
+    litellm_params:
+      model: openrouter/meta-llama/llama-3.1-8b-instruct
+      api_key: os.environ/OPENROUTER_API_KEY
+
+litellm_general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+
+litellm_litellm_settings:
+  drop_params: true
+
+# source mode only: venv holding litellm[proxy].
+litellm_source_venv: /opt/litellm/venv
