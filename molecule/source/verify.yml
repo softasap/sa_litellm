@@ -3,8 +3,9 @@
 # after converge + idempotence. Proves the deployment WORKS from the RUNNER:
 # gateway reachable outside the machine, master key retrieved from the
 # instance file, provider model registered, readiness 200 (no-DB body), and
-# — when a real OPENROUTER_API_KEY is in the runner env — a real end-to-end
-# chat completion through litellm → openrouter.
+# — ONLY when the proxy actually holds a real OPENROUTER_API_KEY
+# (preflight-detected from the rendered env; CI skips this loudly) — a
+# real end-to-end chat completion through litellm → openrouter.
 - name: Verify role under test
   hosts: all
   gather_facts: true
@@ -24,6 +25,24 @@
     - name: Verify | Collect instance ipv4 address
       ansible.builtin.set_fact:
         litellm_instance_ip: "{{ ansible_default_ipv4.address }}"
+
+    # CI mode has no real provider key: converge falls back to the
+    # sk-or-dummy placeholder. Preflight reads the RENDERED env file the
+    # systemd unit actually uses — what the proxy really has, not the
+    # controller env. no_log: the file also holds the master key; only
+    # the boolean fact below is ever displayed.
+    - name: Verify | Preflight — read the rendered proxy env
+      ansible.builtin.slurp:
+        src: "{{ litellm_config_dir }}/litellm.env"
+      register: litellm_verify_env_raw
+      become: true
+      no_log: true
+
+    - name: Verify | Set openrouter_key_present
+      # True only when the rendered env carries a real-looking key
+      # (>= 20 chars, not the sk-or-dummy CI placeholder).
+      ansible.builtin.set_fact:
+        openrouter_key_present: "{{ litellm_verify_env_raw.content | b64decode is search('(?m)^OPENROUTER_API_KEY=\"?(?!sk-or-dummy)[A-Za-z0-9._-]{20,}') }}"
 
     - name: Verify | Slurp master key from the instance
       ansible.builtin.slurp:
@@ -104,8 +123,8 @@
         fail_msg: "readiness not healthy: {{ litellm_readiness.status }} {{ litellm_readiness.json | default({}) }}"
         success_msg: "worker ready, db Not connected (expected no-DB body)"
 
-    # Real end-to-end call — only when a real key was supplied via the
-    # environment (the converge fallback is the sk-or-dummy placeholder).
+    # Real end-to-end call — ONLY when the proxy actually holds a real
+    # OpenRouter key (preflight above); skipped loudly otherwise (CI).
     - name: Verify | Real openrouter completion through litellm
       ansible.builtin.uri:
         url: "http://{{ litellm_instance_ip }}:{{ litellm_port }}/v1/chat/completions"
@@ -121,12 +140,27 @@
               content: "Reply with the single word: ok"
         return_content: true
       register: litellm_completion
-      until: litellm_completion.status == 200 and (litellm_completion.json.choices[0].message.content | default('') | length) > 0
-      retries: 12
+      # Retry ONLY transient conditions (connection errors / 5xx); 4xx
+      # auth/model errors are terminal — fail fast instead of burning the
+      # retry budget on a permanent 401.
+      until: >-
+        litellm_completion.status is defined
+        and (litellm_completion.status == 200
+             or (litellm_completion.status | int >= 400 and litellm_completion.status | int < 500))
+      retries: 6
       delay: 10
       delegate_to: localhost
       become: false
-      when: lookup('env', 'OPENROUTER_API_KEY') is not match('^sk-or-dummy')
+      failed_when: >-
+        litellm_completion.status is not defined
+        or (litellm_completion.status | int >= 400 and litellm_completion.status | int < 500)
+        or (litellm_completion.status == 200 and (litellm_completion.json.choices[0].message.content | default('') | length) == 0)
+      when: openrouter_key_present | default(false)
+
+    - name: Verify | SKIP notice — real OpenRouter completion
+      ansible.builtin.debug:
+        msg: "SKIP: real OpenRouter completion not executed — the proxy has no real OPENROUTER_API_KEY (CI mode); deployment/auth/model-registration/readiness assertions still validated"
+      when: not (openrouter_key_present | default(false))
 
     - name: Verify | Assert completion returned content
       ansible.builtin.assert:

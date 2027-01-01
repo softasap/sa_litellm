@@ -27,6 +27,29 @@
       ansible.builtin.set_fact:
         litellm_instance_ip: "{{ ansible_default_ipv4.address }}"
 
+    # CI mode has no real provider key: converge falls back to the
+    # sk-or-dummy placeholder. Preflight checks what the PROXY actually
+    # holds (container env), not the controller env. Output is only
+    # PRESENT/ABSENT — the key value itself is never echoed. The virtual
+    # key / DB persistence / negative-key GOLD below needs no upstream.
+    - name: Verify | Preflight — does the proxy actually hold an OpenRouter key?
+      ansible.builtin.command:
+        argv:
+          - docker
+          - exec
+          - "{{ litellm_container_name }}"
+          - python3
+          - -c
+          - "import os; k = os.environ.get('OPENROUTER_API_KEY', ''); print('PRESENT' if len(k) >= 20 and k != 'sk-or-dummy' else 'ABSENT')"
+      register: litellm_key_preflight
+      changed_when: false
+      failed_when: litellm_key_preflight.stdout not in ['PRESENT', 'ABSENT']
+      become: true
+
+    - name: Verify | Set openrouter_key_present
+      ansible.builtin.set_fact:
+        openrouter_key_present: "{{ litellm_key_preflight.stdout == 'PRESENT' }}"
+
     - name: Verify | Slurp master key from the instance
       ansible.builtin.slurp:
         src: "{{ litellm_master_key_file }}"
@@ -178,13 +201,21 @@
               content: "Reply with the single word: ok"
         return_content: true
       register: litellm_vk_completion
-      until: litellm_vk_completion.status == 200 and (litellm_vk_completion.json.choices[0].message.content | default('') | length) > 0
-      retries: 12
+      # Retry ONLY transient conditions; 4xx auth/model errors fail fast.
+      until: >-
+        litellm_vk_completion.status is defined
+        and (litellm_vk_completion.status == 200
+             or (litellm_vk_completion.status | int >= 400 and litellm_vk_completion.status | int < 500))
+      retries: 6
       delay: 10
       delegate_to: localhost
       become: false
       no_log: true
-      when: lookup('env', 'OPENROUTER_API_KEY') is not match('^sk-or-dummy')
+      failed_when: >-
+        litellm_vk_completion.status is not defined
+        or (litellm_vk_completion.status | int >= 400 and litellm_vk_completion.status | int < 500)
+        or (litellm_vk_completion.status == 200 and (litellm_vk_completion.json.choices[0].message.content | default('') | length) == 0)
+      when: openrouter_key_present | default(false)
 
     - name: Verify | Assert virtual-key completion (content + model echoed)
       ansible.builtin.assert:
@@ -229,13 +260,20 @@
               content: "Reply with the single word: ok"
         return_content: true
       register: litellm_vk_completion_restart
-      until: litellm_vk_completion_restart.status == 200 and (litellm_vk_completion_restart.json.choices[0].message.content | default('') | length) > 0
-      retries: 12
+      until: >-
+        litellm_vk_completion_restart.status is defined
+        and (litellm_vk_completion_restart.status == 200
+             or (litellm_vk_completion_restart.status | int >= 400 and litellm_vk_completion_restart.status | int < 500))
+      retries: 6
       delay: 10
       delegate_to: localhost
       become: false
       no_log: true
-      when: lookup('env', 'OPENROUTER_API_KEY') is not match('^sk-or-dummy')
+      failed_when: >-
+        litellm_vk_completion_restart.status is not defined
+        or (litellm_vk_completion_restart.status | int >= 400 and litellm_vk_completion_restart.status | int < 500)
+        or (litellm_vk_completion_restart.status == 200 and (litellm_vk_completion_restart.json.choices[0].message.content | default('') | length) == 0)
+      when: openrouter_key_present | default(false)
 
     - name: Verify | Assert post-restart virtual-key completion
       ansible.builtin.assert:
@@ -244,6 +282,11 @@
         fail_msg: "virtual key stopped working after proxy restart (DB persistence broken)"
         success_msg: "virtual key survived the proxy restart (DB persistence proven)"
       when: litellm_vk_completion_restart is not skipped
+
+    - name: Verify | SKIP notice — real OpenRouter completions
+      ansible.builtin.debug:
+        msg: "SKIP: virtual-key completions (pre/post restart) not executed — the proxy has no real OPENROUTER_API_KEY (CI mode); key creation, SQL persistence, restart survival and the negative-key 401 are still fully validated"
+      when: not (openrouter_key_present | default(false))
 
     # --- GOLD step 5 (negative): a garbage key must be rejected — proves
     # the auth layer really validates against the DB. Auth fails before any
