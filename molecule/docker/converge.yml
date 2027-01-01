@@ -100,6 +100,16 @@
       changed_when: false
       become: true
 
+    # Cheap insurance against disk pressure (the CI pull died with "no
+    # space left on device" — see the workflow's disk-cleanup step for the
+    # real headroom fix). On a fresh nested daemon this frees ~nothing;
+    # it only pays off when a previous run left store residue.
+    - name: Acceptance | Prune the nested docker store
+      community.docker.docker_prune:
+        images: true
+        build: true
+      become: true
+
   tasks:
     - name: Apply role under test
       ansible.builtin.include_role:

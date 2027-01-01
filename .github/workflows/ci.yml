@@ -84,6 +84,27 @@ jobs:
           mkdir -p ~/.ansible/roles
           git clone --depth 1 --branch 2.3.0 https://github.com/softasap/sa-docker.git ~/.ansible/roles/softasap.sa_docker
 
+      # The nested-DinD molecule run pulls a ~2GB image and extracts it
+      # under the vfs storage driver (which duplicates layer content) —
+      # run 53143838246 died with "no space left on device" mid-pull.
+      # Free the fat preinstalled toolchains first (the standard GH
+      # recipe; ~15-25GB) — explicit paths only, tolerant, evidence in
+      # the log. /opt/hostedtoolcache stays (setup-python lives there).
+      - name: Free up runner disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android || true
+          sudo rm -rf /usr/share/dotnet || true
+          sudo rm -rf /usr/share/swift || true
+          sudo rm -rf /opt/ghc || true
+          sudo rm -rf /usr/local/.ghcup || true
+          sudo rm -rf /usr/share/rust || true
+          sudo rm -rf /opt/hostedtoolcache/CodeQL || true
+          sudo swapoff -a || true
+          sudo rm -f /mnt/swapfile || true
+          sudo docker image prune -af || true
+          echo "=== disk after cleanup ==="
+          df -h /
+
       - name: Run Molecule tests.
         run: poetry run molecule test -s docker
         env:
