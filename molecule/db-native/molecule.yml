@@ -1,0 +1,35 @@
+---
+dependency:
+  name: galaxy
+driver:
+  name: docker
+# Ubuntu 26.04 ONLY (standing directive for this role's scenarios).
+# Native postgres + native systemd litellm INSIDE the container — no
+# nested docker needed here (nothing dockerized), but the safe
+# systemd-in-container recipe is still mandatory (cgroup v2): privileged
+# + PRIVATE cgroup namespace + a wrapper that mounts a FRESH cgroup2
+# inside it before exec'ing /sbin/init. NEVER bind /sys/fs/cgroup from
+# the host and NEVER use cgroupns_mode: host — a writable host cgroup
+# tree lets containerized systemd kill host services (observed host
+# reboots).
+platforms:
+  - name: sa_litellm-db-native-01
+    image: "geerlingguy/docker-ubuntu2604-ansible:latest"
+    command: ${MOLECULE_DOCKER_COMMAND:-/bin/sh -c 'mount -t cgroup2 cgroup /sys/fs/cgroup && exec /sbin/init'}
+    command_handling: correct
+    cgroupns_mode: private
+    privileged: true
+    pre_build_image: true
+    # NO custom networks, NO published_ports: litellm binds inside the
+    # instance and the runner reaches the instance IP:4000 directly.
+provisioner:
+  name: ansible
+  log: true
+  inventory:
+    host_vars:
+      sa_litellm-db-native-01:
+        role_under_test: ${MOLECULE_TEST_ROLE:-role_under_test}
+verifier:
+  name: ansible
+scenario:
+  name: db-native

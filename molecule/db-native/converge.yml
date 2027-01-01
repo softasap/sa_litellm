@@ -1,0 +1,98 @@
+---
+# RULE: no play-level become. The role must never inherit global root —
+# role tasks declare become: true individually where they need it.
+# (Connection user in these containers is root anyway, but keep the shape
+# identical to the docker scenario so the rule holds everywhere.)
+#
+# NATIVE install path with the optional database ENABLED: source-deployed
+# litellm (venv + systemd) + host-local postgres provisioned by
+# softasap.sa_postgres (conditional include_role inside the role). The
+# sa_postgres role is pinned to the LOCAL sibling repo via the scenario
+# roles symlink (roles/softasap.sa_postgres -> ../../../../sa-postgres) —
+# ansible always searches playbook_dir/roles, so no extra roles-path
+# config is needed; the literal dotted name is what the include_role
+# resolves against. PG 19 (sa_postgres default) is available from PGDG
+# for the 26.04 'resolute' suite.
+- name: Converge
+  hosts: all
+
+  vars:
+    # Pinned: python3.13 (installed later for the litellm venv) must NOT
+    # win interpreter auto-discovery mid-run — target modules (psycopg2,
+    # docker SDK) live on the distro python3.
+    ansible_python_interpreter: /usr/bin/python3
+
+  pre_tasks:
+    - name: Display role under test
+      ansible.builtin.debug:
+        var: role_under_test
+
+    - name: Display OS family
+      ansible.builtin.debug:
+        var: ansible_os_family
+
+    # geerlingguy images ship with empty/stale apt lists — refresh before
+    # the role and sa_postgres install anything. cache_valid_time keeps
+    # idempotence green; retries ride out unattended-upgrades holding the
+    # dpkg lock. This pre_task carries its own become: NOT inherited by
+    # the role.
+    - name: Refresh apt package lists
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 86400
+      become: true
+      retries: 5
+      delay: 30
+      register: apt_refresh
+      until: apt_refresh is not failed
+      when: ansible_pkg_mgr == 'apt'
+
+    # prisma-client-py (litellm's source-install DB driver) is ARCHIVED —
+    # 0.15.0 is its final release — and its generated client never finishes
+    # importing on python 3.14 (resolute's only python): the py3.14
+    # annotation evaluation of the 155k-line generated types module does
+    # not terminate (verified: 240s probe, rc=124; faulthandler pins it in
+    # typing_extensions __new__ -> annotationlib). The venv therefore runs
+    # on python3.13 from deadsnakes.
+    - name: DBN | Install software-properties-common (PPA support)
+      ansible.builtin.apt:
+        name: software-properties-common
+        state: present
+      become: true
+
+    - name: DBN | Fetch deadsnakes signing key
+      # add-apt-repository's hkp keyserver fetch fails from this network;
+      # the HTTPS armored-key lookup by FULL fingerprint is the robust form.
+      ansible.builtin.get_url:
+        url: "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0xF23C5A6CF475977595C89F51BA6932366A755776"
+        dest: /usr/share/keyrings/deadsnakes.asc
+        mode: "0644"
+      become: true
+
+    - name: DBN | Add deadsnakes PPA repository
+      ansible.builtin.apt_repository:
+        repo: "deb [signed-by=/usr/share/keyrings/deadsnakes.asc] https://ppa.launchpadcontent.net/deadsnakes/ppa/ubuntu {{ ansible_distribution_release }} main"
+        state: present
+      become: true
+
+    - name: DBN | Install python3.13 + venv support
+      ansible.builtin.apt:
+        name:
+          - python3.13
+          - python3.13-venv
+        state: present
+      become: true
+
+  tasks:
+    - name: Apply role under test (native install, database ENABLED)
+      ansible.builtin.include_role:
+        name: "{{ role_under_test | default('role_under_test') }}"
+      vars:
+        litellm_install_mode: source
+        litellm_database_enabled: true
+        litellm_source_python_bin: python3.13
+        # Deterministic key for verification; the real OpenRouter key (if any)
+        # travels via the environment, never in committed files.
+        litellm_master_key: sk-molecule-fixed-test-key
+        litellm_env:
+          OPENROUTER_API_KEY: "{{ lookup('env', 'OPENROUTER_API_KEY') | default('sk-or-dummy', true) }}"

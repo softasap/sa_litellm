@@ -1,0 +1,14 @@
+[Unit]
+Description=LiteLLM proxy gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile={{ litellm_config_dir }}/litellm.env
+ExecStart={{ litellm_source_venv }}/bin/litellm --config {{ litellm_config_file }} --host {{ litellm_bind_address }} --port {{ litellm_port }}
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

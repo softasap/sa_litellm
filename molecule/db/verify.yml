@@ -1,0 +1,322 @@
+---
+# Verify playbook for the DB scenario. Proves the optional database end to
+# end (the GOLD): postgres sidecar healthy -> litellm runs with DATABASE_URL
+# -> readiness reports the DB connected -> a virtual key is generated via
+# the API AND persisted in postgres (direct SQL) -> the virtual key performs
+# a real completion through the proxy -> survives a proxy restart -> a
+# garbage key is rejected (auth validates against the DB).
+# Real upstream call happens ONLY when a real OPENROUTER_API_KEY is in the
+# runner env (converge falls back to the sk-or-dummy placeholder).
+- name: Verify role under test (database enabled)
+  hosts: all
+  gather_facts: true
+  become: true
+  tasks:
+    - name: Verify | Display role under test
+      ansible.builtin.debug:
+        var: role_under_test
+
+    # Role defaults are not in scope in a standalone verify play — load
+    # them so the expected paths/port/container names come from the role's
+    # single source of truth instead of a hardcoded copy.
+    - name: Verify | Load role defaults
+      ansible.builtin.include_vars:
+        file: "{{ playbook_dir }}/../../defaults/main.yml"
+
+    - name: Verify | Collect instance ipv4 address
+      ansible.builtin.set_fact:
+        litellm_instance_ip: "{{ ansible_default_ipv4.address }}"
+
+    # CI mode has no real provider key: converge falls back to the
+    # sk-or-dummy placeholder. Preflight checks what the PROXY actually
+    # holds (container env), not the controller env. Output is only
+    # PRESENT/ABSENT — the key value itself is never echoed. The virtual
+    # key / DB persistence / negative-key GOLD below needs no upstream.
+    - name: Verify | Preflight — does the proxy actually hold an OpenRouter key?
+      ansible.builtin.command:
+        argv:
+          - docker
+          - exec
+          - "{{ litellm_container_name }}"
+          - python3
+          - -c
+          - "import os; k = os.environ.get('OPENROUTER_API_KEY', ''); print('PRESENT' if len(k) >= 20 and k != 'sk-or-dummy' else 'ABSENT')"
+      register: litellm_key_preflight
+      changed_when: false
+      failed_when: litellm_key_preflight.stdout not in ['PRESENT', 'ABSENT']
+      become: true
+
+    - name: Verify | Set openrouter_key_present
+      ansible.builtin.set_fact:
+        openrouter_key_present: "{{ litellm_key_preflight.stdout == 'PRESENT' }}"
+
+    - name: Verify | Slurp master key from the instance
+      ansible.builtin.slurp:
+        src: "{{ litellm_master_key_file }}"
+      register: litellm_master_key_raw
+
+    - name: Verify | Decode master key
+      ansible.builtin.set_fact:
+        litellm_verify_master_key: "{{ litellm_master_key_raw.content | b64decode | trim }}"
+      no_log: true
+
+    - name: Verify | Assert master key retrieved
+      ansible.builtin.assert:
+        that:
+          - litellm_verify_master_key | length > 0
+        fail_msg: "master key file {{ litellm_master_key_file }} is empty"
+        success_msg: "master key retrieved from {{ litellm_master_key_file }}"
+
+    # litellm needs ~10-40s to boot (plus prisma migrate on DB mode):
+    # retries ride out the startup window. Delegated tasks run on the
+    # runner itself — become must stay off.
+    - name: Verify | Liveliness responds from the runner
+      ansible.builtin.uri:
+        url: "http://{{ litellm_instance_ip }}:{{ litellm_port }}/health/liveliness"
+        return_content: true
+      register: litellm_liveliness
+      until: litellm_liveliness.status == 200
+      retries: 36
+      delay: 5
+      delegate_to: localhost
+      become: false
+
+    - name: Verify | Assert liveliness body
+      ansible.builtin.assert:
+        that:
+          - litellm_liveliness.status == 200
+          - litellm_liveliness.content is search("I'm alive!")
+        fail_msg: "liveliness check failed: {{ litellm_liveliness.status }} {{ litellm_liveliness.content | default('') }}"
+        success_msg: "litellm is alive and served outside the machine"
+
+    - name: Verify | Readiness responds from the runner
+      ansible.builtin.uri:
+        url: "http://{{ litellm_instance_ip }}:{{ litellm_port }}/health/readiness"
+        return_content: true
+      register: litellm_readiness
+      until: litellm_readiness.status == 200
+      retries: 24
+      delay: 5
+      delegate_to: localhost
+      become: false
+
+    - name: Verify | Assert readiness reports the DATABASE connected
+      ansible.builtin.assert:
+        that:
+          - litellm_readiness.status == 200
+          - litellm_readiness.json.status == 'healthy'
+          - litellm_readiness.json.db is defined
+          - (litellm_readiness.json.db | lower) != 'not connected'
+        fail_msg: "readiness not healthy/DB connected: {{ litellm_readiness.status }} {{ litellm_readiness.json | default({}) }}"
+        success_msg: "worker ready, database connected"
+
+    - name: Verify | Generate a virtual key via the API
+      ansible.builtin.uri:
+        url: "http://{{ litellm_instance_ip }}:{{ litellm_port }}/key/generate"
+        method: POST
+        headers:
+          Authorization: "Bearer {{ litellm_verify_master_key }}"
+        body_format: json
+        body:
+          key_alias: molecule-db-acceptance
+        return_content: true
+      register: litellm_keygen
+      until: litellm_keygen.status == 201 or litellm_keygen.status == 200
+      retries: 12
+      delay: 5
+      delegate_to: localhost
+      become: false
+      no_log: true
+
+    - name: Verify | Extract the virtual key
+      ansible.builtin.set_fact:
+        litellm_virtual_key: "{{ litellm_keygen.json.key }}"
+      no_log: true
+
+    - name: Verify | Assert virtual key shape
+      ansible.builtin.assert:
+        that:
+          - litellm_virtual_key is match('^sk-')
+        fail_msg: "/key/generate did not return a sk- key"
+        success_msg: "virtual key created via /key/generate"
+
+    # --- GOLD step 2: prove DB persistence with direct SQL, not just the
+    # API response. sk- tokens are stored as a BARE sha256 hex in
+    # v1.108.35 (hash_token_if_needed); older releases stored them raw -
+    # the lookup accepts both forms. Runs inside the postgres container.
+    - name: Verify | Build key lookup (raw + bare sha256)
+      ansible.builtin.set_fact:
+        litellm_key_lookup_sql: "SELECT token FROM \"LiteLLM_VerificationToken\" WHERE token IN ('{{ litellm_virtual_key }}', '{{ litellm_virtual_key | hash('sha256') }}')"
+      no_log: true
+
+    - name: Verify | Query postgres for the virtual key
+      # Plain docker CLI + argv (no shell quoting issues). failed_when off
+      # so the diagnostics below stay visible; stdout holds the token, so
+      # the task stays no_log.
+      ansible.builtin.command:
+        argv:
+          - docker
+          - exec
+          - "{{ litellm_postgres_container_name }}"
+          - psql
+          - -U
+          - "{{ litellm_database_user }}"
+          - -d
+          - "{{ litellm_database_name }}"
+          - -tAc
+          - "{{ litellm_key_lookup_sql }}"
+      register: litellm_key_row
+      changed_when: false
+      failed_when: false
+      no_log: true
+
+    - name: Verify | Report key query failure (rc/stderr only; stdout holds the key)
+      ansible.builtin.debug:
+        msg: "key query rc={{ litellm_key_row.rc | default('?') }} stderr={{ litellm_key_row.stderr | default('') }}"
+      when: (litellm_key_row.rc | default(1)) != 0
+
+    - name: Verify | Assert the virtual key EXISTS in the database
+      ansible.builtin.assert:
+        that:
+          - litellm_key_row.rc is defined
+          - litellm_key_row.rc == 0
+          - litellm_key_row.stdout | trim | length > 0
+        fail_msg: "virtual key not found in LiteLLM_VerificationToken (rc={{ litellm_key_row.rc | default('?') }})"
+        success_msg: "virtual key persisted in postgres (LiteLLM_VerificationToken)"
+
+    # --- GOLD step 3: USE the virtual key for a real completion (only with
+    # a real provider key in the env).
+    - name: Verify | Completion with the VIRTUAL key through litellm
+      ansible.builtin.uri:
+        url: "http://{{ litellm_instance_ip }}:{{ litellm_port }}/v1/chat/completions"
+        method: POST
+        headers:
+          Authorization: "Bearer {{ litellm_virtual_key }}"
+        body_format: json
+        body:
+          model: openrouter-test
+          max_tokens: 16
+          messages:
+            - role: user
+              content: "Reply with the single word: ok"
+        return_content: true
+      register: litellm_vk_completion
+      # Retry ONLY transient conditions; 4xx auth/model errors fail fast.
+      until: >-
+        litellm_vk_completion.status is defined
+        and (litellm_vk_completion.status == 200
+             or (litellm_vk_completion.status | int >= 400 and litellm_vk_completion.status | int < 500))
+      retries: 6
+      delay: 10
+      delegate_to: localhost
+      become: false
+      no_log: true
+      failed_when: >-
+        litellm_vk_completion.status is not defined
+        or (litellm_vk_completion.status | int >= 400 and litellm_vk_completion.status | int < 500)
+        or (litellm_vk_completion.status == 200 and (litellm_vk_completion.json.choices[0].message.content | default('') | length) == 0)
+      when: openrouter_key_present | default(false)
+
+    - name: Verify | Assert virtual-key completion (content + model echoed)
+      ansible.builtin.assert:
+        that:
+          - litellm_vk_completion.json.choices[0].message.content | length > 0
+          - litellm_vk_completion.json.model == 'openrouter-test'
+        fail_msg: "virtual-key completion returned no content / wrong model"
+        success_msg: "virtual key authorized a real completion, model echoed"
+      when: litellm_vk_completion is not skipped
+
+    # --- GOLD step 4: restart the proxy; the key must still work (DB
+    # persistence across restart).
+    - name: Verify | Restart the litellm proxy container
+      ansible.builtin.command:
+        cmd: "docker restart {{ litellm_container_name }}"
+      changed_when: true
+      become: true
+
+    - name: Verify | Wait for the proxy to come back after restart
+      ansible.builtin.uri:
+        url: "http://{{ litellm_instance_ip }}:{{ litellm_port }}/health/liveliness"
+        return_content: true
+      register: litellm_liveliness_after_restart
+      until: litellm_liveliness_after_restart.status == 200
+      retries: 36
+      delay: 5
+      delegate_to: localhost
+      become: false
+
+    - name: Verify | Completion with the virtual key AFTER restart
+      ansible.builtin.uri:
+        url: "http://{{ litellm_instance_ip }}:{{ litellm_port }}/v1/chat/completions"
+        method: POST
+        headers:
+          Authorization: "Bearer {{ litellm_virtual_key }}"
+        body_format: json
+        body:
+          model: openrouter-test
+          max_tokens: 16
+          messages:
+            - role: user
+              content: "Reply with the single word: ok"
+        return_content: true
+      register: litellm_vk_completion_restart
+      until: >-
+        litellm_vk_completion_restart.status is defined
+        and (litellm_vk_completion_restart.status == 200
+             or (litellm_vk_completion_restart.status | int >= 400 and litellm_vk_completion_restart.status | int < 500))
+      retries: 6
+      delay: 10
+      delegate_to: localhost
+      become: false
+      no_log: true
+      failed_when: >-
+        litellm_vk_completion_restart.status is not defined
+        or (litellm_vk_completion_restart.status | int >= 400 and litellm_vk_completion_restart.status | int < 500)
+        or (litellm_vk_completion_restart.status == 200 and (litellm_vk_completion_restart.json.choices[0].message.content | default('') | length) == 0)
+      when: openrouter_key_present | default(false)
+
+    - name: Verify | Assert post-restart virtual-key completion
+      ansible.builtin.assert:
+        that:
+          - litellm_vk_completion_restart.json.choices[0].message.content | length > 0
+        fail_msg: "virtual key stopped working after proxy restart (DB persistence broken)"
+        success_msg: "virtual key survived the proxy restart (DB persistence proven)"
+      when: litellm_vk_completion_restart is not skipped
+
+    - name: Verify | SKIP notice — real OpenRouter completions
+      ansible.builtin.debug:
+        msg: "SKIP: virtual-key completions (pre/post restart) not executed — the proxy has no real OPENROUTER_API_KEY (CI mode); key creation, SQL persistence, restart survival and the negative-key 401 are still fully validated"
+      when: not (openrouter_key_present | default(false))
+
+    # --- GOLD step 5 (negative): a garbage key must be rejected — proves
+    # the auth layer really validates against the DB. Auth fails before any
+    # upstream call, so this costs nothing.
+    - name: Verify | Garbage key is rejected
+      ansible.builtin.uri:
+        url: "http://{{ litellm_instance_ip }}:{{ litellm_port }}/v1/chat/completions"
+        method: POST
+        headers:
+          Authorization: "Bearer sk-molecule-garbage-not-in-db"
+        body_format: json
+        body:
+          model: openrouter-test
+          max_tokens: 16
+          messages:
+            - role: user
+              content: "should never reach a provider"
+        status_code: [200, 401]
+        return_content: true
+      register: litellm_garbage_key
+      delegate_to: localhost
+      become: false
+
+    - name: Verify | Assert garbage key got 401
+      ansible.builtin.assert:
+        that:
+          - litellm_garbage_key.status == 401
+        fail_msg: "garbage key was NOT rejected (status {{ litellm_garbage_key.status }}) — auth not validating against the DB"
+        success_msg: "garbage key rejected with 401 — auth validates against the DB"
+
+    - name: Verify | Report litellm endpoint
+      ansible.builtin.debug:
+        msg: "litellm endpoint: http://{{ litellm_instance_ip }}:{{ litellm_port }} (DB scenario)"

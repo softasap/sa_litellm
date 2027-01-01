@@ -1,0 +1,74 @@
+---
+# RULE: no play-level become. The role must never inherit global root —
+# role tasks declare become: true individually where they need it.
+# Pre-tasks needing root (apt cache refresh) carry their own become: true,
+# which is NOT inherited by include_role.
+- name: Converge
+  hosts: all
+
+  pre_tasks:
+    - name: Display role under test
+      ansible.builtin.debug:
+        var: role_under_test
+
+    - name: Pre tasks debug
+      ansible.builtin.debug:
+        msg: "Pre tasks section for {{ ansible_host }}"
+
+    - name: Set default facts
+      ansible.builtin.set_fact:
+        remote_ip_address: "{{ ansible_host }}"
+
+    # Fresh generic boxes self-reboot mid-run when converge collides with
+    # first-boot background activity, killing sshd ~15-20 min in.
+    # rc 124 = cloud-init still running after 300s: FAIL (half-booted box).
+    # rc 127 (no cloud-init binary) passes.
+    - name: Wait for cloud-init to settle on freshly created boxes
+      ansible.builtin.command: timeout 300 cloud-init status --wait
+      register: cloud_init_settle
+      changed_when: false
+      failed_when: cloud_init_settle.rc == 124
+
+    # cloud images ship months-old apt lists — refresh before the role
+    # and sa_docker install anything. cache_valid_time keeps idempotence
+    # green; retries ride out unattended-upgrades holding the dpkg lock.
+    - name: Refresh apt package lists
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 86400
+      become: true
+      retries: 5
+      delay: 30
+      register: apt_refresh
+      until: apt_refresh is not failed
+      when: ansible_pkg_mgr == 'apt'
+
+    # Docker is the deployment platform for the docker install mode —
+    # installed with the softasap.sa_docker role, resolved via the
+    # parent-dir roles path molecule injects, Debian family only.
+    # REAL daemon: no docker_test, no option_install_docker_python.
+    - name: Acceptance | Install docker engine (softasap.sa_docker)
+      ansible.builtin.include_role:
+        name: softasap.sa_docker
+
+    - name: Acceptance | Wait for docker daemon
+      ansible.builtin.command: docker info
+      register: docker_ready
+      until: docker_ready.rc == 0
+      retries: 12
+      delay: 5
+      changed_when: false
+      # root talks to the socket directly — the vagrant user is not in the
+      # docker group until a new login session.
+      become: true
+
+  tasks:
+    - name: Apply role under test
+      ansible.builtin.include_role:
+        name: "{{ role_under_test }}"
+      vars:
+        # Deterministic key for verification; the real OpenRouter key (if any)
+        # travels via the environment, never in committed files.
+        litellm_master_key: sk-molecule-fixed-test-key
+        litellm_env:
+          OPENROUTER_API_KEY: "{{ lookup('env', 'OPENROUTER_API_KEY') | default('sk-or-dummy', true) }}"

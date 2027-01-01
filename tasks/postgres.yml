@@ -1,0 +1,40 @@
+---
+# Docker mode, DB enabled: postgres sidecar on a dedicated network + wait
+# for healthy before litellm is (re)created pointing at it. Password rides
+# in container env - no_log keeps it out of output.
+
+- name: LITELLM | Create database network
+  community.docker.docker_network:
+    name: "{{ litellm_database_network }}"
+    state: present
+  become: true
+
+- name: LITELLM | Run postgres container
+  community.docker.docker_container:
+    name: "{{ litellm_postgres_container_name }}"
+    image: "{{ litellm_postgres_image }}:{{ litellm_postgres_tag }}"
+    env:
+      POSTGRES_DB: "{{ litellm_database_name }}"
+      POSTGRES_USER: "{{ litellm_database_user }}"
+      POSTGRES_PASSWORD: "{{ litellm_database_password }}"
+    volumes:
+      - "{{ litellm_database_volume }}:/var/lib/postgresql/data"
+    networks:
+      - name: "{{ litellm_database_network }}"
+    restart_policy: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U {{ litellm_database_user }} -d {{ litellm_database_name }}"]
+      interval: 10s
+      retries: 12
+      start_period: 20s
+  become: true
+  no_log: true
+
+- name: LITELLM | Wait for postgres to report healthy
+  community.docker.docker_container_info:
+    name: "{{ litellm_postgres_container_name }}"
+  register: litellm_postgres_info
+  until: litellm_postgres_info.container.State.Health.Status == 'healthy'
+  retries: 30
+  delay: 5
+  become: true

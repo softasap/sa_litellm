@@ -1,0 +1,91 @@
+---
+# Docker mode: python SDK for community.docker, then the proxy container.
+# The docker ENGINE itself comes from softasap.sa_docker when the consumer
+# wants it - no meta dependency here (source mode needs no docker).
+# NO restart handler: docker_container recreates on env/image changes and
+# litellm file-watches config.yaml, so config edits reload in place.
+
+- name: LITELLM | Install docker python SDK
+  ansible.builtin.package:
+    name: python3-docker
+    state: present
+  become: true
+
+- name: LITELLM | Provision postgres sidecar (optional DB)
+  # Runs before the proxy so DATABASE_URL points at a healthy postgres.
+  ansible.builtin.include_tasks: postgres.yml
+  when: litellm_database_enabled | bool
+
+# Pull is split from the container task: docker_image carries no secrets
+# (readable errors, no no_log needed) and the retries ride out transient
+# registry stalls — the observed CI failure mode (~2 min of pull progress,
+# then a >60s silent gap hits docker-py's per-call timeout and the old
+# combined task died censored by no_log). A resumed pull reuses cached
+# layers, so retries are cheap. Gated on presence: docker_image with
+# source=pull re-pulls unconditionally (changed every run), so the
+# inspection task keeps re-converges at changed=0.
+- name: LITELLM | Check if the proxy image is already present
+  community.docker.docker_image_info:
+    name:
+      - "{{ litellm_docker_image }}:{{ litellm_docker_tag }}"
+  register: litellm_image_info
+  become: true
+
+- name: LITELLM | Pre-pull the proxy image (retries transient registry stalls)
+  community.docker.docker_image:
+    name: "{{ litellm_docker_image }}:{{ litellm_docker_tag }}"
+    source: pull
+  register: litellm_image_pull
+  until: litellm_image_pull is succeeded
+  retries: 4
+  delay: 15
+  become: true
+  when: litellm_image_info.images | length == 0
+
+- name: LITELLM | Run litellm container
+  block:
+    - name: LITELLM | Run litellm container (inner)
+      community.docker.docker_container:
+        name: "{{ litellm_container_name }}"
+        image: "{{ litellm_docker_image }}:{{ litellm_docker_tag }}"
+        command: ["--config", "/app/config.yaml"]
+        ports:
+          - "{{ litellm_bind_address }}:{{ litellm_port }}:4000"
+        volumes:
+          - "{{ litellm_config_file }}:/app/config.yaml:ro"
+        env: "{{ {'LITELLM_MASTER_KEY': litellm_master_key} | combine(litellm_env) | combine({'DATABASE_URL': litellm_database_url} if litellm_database_enabled | bool else {}) }}"
+        # DB mode: attach to the sidecar's network (host = postgres container
+        # name). No-DB mode: omit -> default bridge, byte-identical to before.
+        networks: "{{ [{'name': litellm_database_network}] if litellm_database_enabled | bool else omit }}"
+        restart_policy: unless-stopped
+        healthcheck:
+          test: ["CMD-SHELL", "python3 -c 'import urllib.request; urllib.request.urlopen(\"http://127.0.0.1:4000/health/liveliness\", timeout=5)'"]
+          interval: 30s
+          retries: 3
+          start_period: 40s
+      become: true
+      # The env dict holds the master key (and any provider keys) - the
+      # failure detail is reported SANITIZED by the rescue below instead.
+      no_log: true
+  rescue:
+    - name: LITELLM | Report container task failure (secrets filtered)
+      # Diagnosability: the main task is no_log'd, so this rescue prints a
+      # sanitized docker/ansible error (module msg + exception head). Secret
+      # filtering is done with the ACTUAL values (master key, provider key
+      # shape, DATABASE_URL credentials) - the env dict itself is never
+      # printed. The image was pre-pulled above, so this failure is a
+      # container create/start problem, not a registry problem.
+      ansible.builtin.debug:
+        msg: >-
+          LITELLM container task failed - sanitized error:
+          {{ ((ansible_failed_result.msg | default('no msg'))
+              ~ ' || exception: '
+              ~ (((ansible_failed_result.exception | default('')) | split('\n') | list)[0:8] | join(' | ')))
+             | regex_replace(litellm_master_key | regex_escape, '***REDACTED-MASTER-KEY***')
+             | regex_replace('sk-or-[A-Za-z0-9_-]+', '***REDACTED-PROVIDER-KEY***')
+             | regex_replace('postgresql://[^:@/\\s]+:[^:@/\\s]+@', 'postgresql://***:***@')
+             | truncate(1200, true, ' ...', 0) }}
+
+    - name: LITELLM | Fail after reporting the sanitized container error
+      ansible.builtin.fail:
+        msg: "litellm container task failed (see the sanitized report above)"
