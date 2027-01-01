@@ -94,6 +94,82 @@ limits of the no-DB mode:
 
 Postgres wiring (`litellm_database_url`) is a planned future variable.
 
+## Optional database (virtual keys, teams, budgets)
+
+Set `litellm_database_enabled: true` to give LiteLLM a postgres backing
+store. Everything stays OFF (and byte-identical to the plain deployment)
+until you do. The postgres provisioner follows the install mode:
+
+- **docker mode** (default): the role also runs a `postgres:17-alpine`
+  sidecar container (`litellm-postgres`, named volume
+  `litellm-postgres-data`, healthcheck-waited) on a dedicated docker
+  network `litellm-db`, and wires `DATABASE_URL` into the proxy container
+  env. Postgres is reachable only on that network — it is not published
+  to the host.
+- **source mode**: the role applies [softasap.sa_postgres](https://galaxy.ansible.com/softasap/sa-postgres)
+  on the host (conditional runtime include — not a meta dependency, since
+  role dependencies cannot be `when`-guarded) with
+  `option_create_app_user: true`, creating the database and user below,
+  plus password auth on localhost. Install the role from galaxy alongside
+  this one (`ansible-galaxy install softasap.sa-postgres`); point at your
+  own database instead by overriding the URL.
+- **python caveat (source mode + DB)**: prisma-client-py is archived
+  (0.15.0 final) and its generated client cannot import on python 3.14+
+  (the annotation evaluation of the generated types module never
+  terminates). On hosts whose default `python3` is 3.14 (Ubuntu 26.04),
+  build the venv with an older interpreter — install `python3.13`
+  (deadsnakes PPA) and set `litellm_source_python_bin: python3.13`.
+  The docker mode ships its own pre-generated client and is unaffected.
+
+Interface:
+
+```yaml
+litellm_database_enabled: true
+litellm_database_name: litellm
+litellm_database_user: litellm
+litellm_database_password: ""            # empty = generate once + store
+                                         # in /etc/litellm/database_password (0600)
+# composed into litellm_database_url when left at its default:
+litellm_database_host: litellm-postgres  # docker mode; source mode: localhost
+litellm_database_port: 5432
+# litellm_database_url: postgresql://user:pass@host:5432/litellm  # full override
+```
+
+The URL lands in the proxy env (docker) or the 0600 systemd
+`EnvironmentFile` (source). The config file gets
+`general_settings.database_url: os.environ/DATABASE_URL` when enabled —
+like the master key, the config file itself holds no secret. A
+role-generated `DATABASE_URL` wins over a `litellm_env` passthrough of
+the same variable.
+
+Virtual keys once the DB is connected:
+
+```shell
+# create a key (admin = master key)
+VK=$(curl -s http://$HOST:4000/key/generate \
+  -H "Authorization: Bearer $LITELLM_MASTER_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"key_alias": "ci"}' | jq -r .key)
+
+# use it exactly like the master key
+curl http://$HOST:4000/v1/chat/completions \
+  -H "Authorization: Bearer $VK" \
+  -d '{"model": "openrouter-test", "messages": [{"role": "user", "content": "hi"}]}'
+```
+
+Keys persist in postgres (`LiteLLM_VerificationModel`) and keep working
+across proxy restarts; `/health/readiness` reports the DB as connected.
+Keys created before the database was enabled: none exist (no-DB mode has
+no keys), so enabling the DB never invalidates an existing client.
+
+The dedicated acceptance scenarios: `molecule/db` (Ubuntu 26.04, docker
+driver, dockerized postgres sidecar — the primary GOLD: creates a virtual
+key, asserts its row in postgres via SQL, calls a completion with it,
+restarts the proxy and calls again, checks a garbage key is rejected with
+401) and `molecule/db-native` (Ubuntu 26.04, source install + host-local
+postgres via softasap.sa_postgres, same proof shape against the native
+postgres).
+
 ## Development and testing
 
 ```shell
@@ -103,7 +179,16 @@ make molecule-libvirt-converge             # converge-only iteration gate
 make molecule-source-libvirt               # source-mode scenario
 make molecule-source-libvirt-converge
 make molecule-docker                       # nested-docker CI scenario
+make molecule-docker-db                    # DB scenario (postgres sidecar + virtual keys)
+make molecule-docker-db-native             # DB scenario, native path (sa_postgres)
 ```
+
+The scenario matrix covers the four deployment shapes, all on Ubuntu
+26.04: `docker` (dockerized litellm, no DB), `db` (dockerized litellm +
+dockerized postgres), `source` (native litellm under systemd, no DB) and
+`db-native` (native litellm under systemd + native postgres via
+softasap.sa_postgres). The `default` scenario additionally exercises the
+docker install mode on the broader VM matrix (ubuntu2404, debian13).
 
 The VM scenarios (default, source) run on vagrant/libvirt; the docker
 scenario is the GitHub CI suite (no KVM on runners). Supply a real

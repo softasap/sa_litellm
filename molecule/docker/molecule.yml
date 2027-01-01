@@ -3,9 +3,10 @@ dependency:
   name: galaxy
 driver:
   name: docker
+# Ubuntu 26.04 ONLY (standing directive for this role's scenarios).
 platforms:
   - name: sa_litellm-docker-01
-    image: "geerlingguy/docker-ubuntu2404-ansible:latest"
+    image: "geerlingguy/docker-ubuntu2604-ansible:latest"
     # Safe systemd-in-container recipe (cgroup v2): privileged + PRIVATE
     # cgroup namespace + a wrapper that mounts a FRESH cgroup2 inside it
     # before exec'ing /sbin/init. NEVER bind /sys/fs/cgroup from the host

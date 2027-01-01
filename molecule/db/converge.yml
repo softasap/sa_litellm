@@ -1,0 +1,118 @@
+---
+# RULE: no play-level become. The role must never inherit global root —
+# role tasks declare become: true individually where they need it.
+# (Connection user in these containers is root anyway, but keep the shape
+# identical to the docker scenario so the rule holds everywhere.)
+#
+# DB scenario: role deployed with litellm_database_enabled: true (docker
+# mode) — the role itself provisions the postgres sidecar + DATABASE_URL
+# wiring. The real OpenRouter key (if any) travels via the runner
+# environment, never in committed files.
+- name: Converge
+  hosts: all
+
+  vars:
+    ansible_python_interpreter: auto
+
+  pre_tasks:
+    - name: Display role under test
+      ansible.builtin.debug:
+        var: role_under_test
+
+    - name: Display OS family
+      ansible.builtin.debug:
+        var: ansible_os_family
+
+    # geerlingguy images ship with empty/stale apt lists — refresh before
+    # the role and sa_docker install anything. cache_valid_time keeps
+    # idempotence green; retries ride out unattended-upgrades holding the
+    # dpkg lock. This pre_task carries its own become: NOT inherited by the
+    # role.
+    - name: Refresh apt package lists
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 86400
+      become: true
+      retries: 5
+      delay: 30
+      register: apt_refresh
+      until: apt_refresh is not failed
+      when: ansible_pkg_mgr == 'apt'
+
+    # Nested docker-in-docker REQUIRES the vfs storage driver (overlay2
+    # fails inside containers: 'invalid argument' on containerd overlay
+    # mounts — per sa-docker's own molecule). docker_test keeps sa_docker
+    # from doing kernel/host work inside the test container.
+    - name: Acceptance | Install nested docker (softasap.sa_docker, vfs storage)
+      ansible.builtin.include_role:
+        name: softasap.sa_docker
+      vars:
+        docker_test: true
+        docker_daemon_config:
+          storage-driver: vfs
+
+    # docker_test skips sa_docker's own daemon-start block (it targets
+    # non-systemd containers) and relies on the apt postinst autostart —
+    # which does NOT happen on the 2604 image (docker.service left
+    # 'inactive (dead)', empty journal, verified 2026-12-31). Clear any
+    # failed state, then start socket-first — the race-free order from
+    # sa_docker's own non-docker_test path (fd:// handover wedge).
+    - name: Acceptance | Clear failed docker units (postinst race)
+      ansible.builtin.command:
+        cmd: systemctl reset-failed docker.service docker.socket
+      changed_when: false
+      failed_when: false
+      become: true
+
+    - name: Acceptance | Start docker daemon (socket first)
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        state: started
+        enabled: true
+      become: true
+      loop:
+        - docker.socket
+        - docker.service
+      register: litellm_docker_start
+      retries: 3
+      delay: 5
+      until: litellm_docker_start is successful
+
+    - name: Acceptance | Check docker storage driver
+      ansible.builtin.command:
+        # literal go-template — Jinja-escaped, else ansible parses {{.Driver}}
+        # as an expression and dies with "unexpected '.'"
+        cmd: docker info --format {{ '{{.Driver}}' }}
+      register: litellm_docker_driver
+      changed_when: false
+      become: true
+
+    # Idempotence: only restarts when the running daemon did not pick up
+    # the vfs driver yet (second converge run sees vfs and skips).
+    - name: Acceptance | Restart docker when storage driver is not vfs
+      ansible.builtin.systemd:
+        name: docker
+        state: restarted
+      become: true
+      when: litellm_docker_driver.stdout | trim != 'vfs'
+
+    - name: Acceptance | Wait for docker daemon
+      ansible.builtin.command: docker info
+      register: docker_ready
+      until: docker_ready.rc == 0
+      retries: 12
+      delay: 5
+      changed_when: false
+      become: true
+
+  tasks:
+    - name: Apply role under test (database ENABLED)
+      ansible.builtin.include_role:
+        name: "{{ role_under_test | default('role_under_test') }}"
+      vars:
+        litellm_database_enabled: true
+        # Deterministic key for verification; the real OpenRouter key (if any)
+        # travels via the environment, never in committed files.
+        litellm_master_key: sk-molecule-fixed-test-key
+        litellm_env:
+          OPENROUTER_API_KEY: "{{ lookup('env', 'OPENROUTER_API_KEY') | default('sk-or-dummy', true) }}"

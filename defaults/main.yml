@@ -32,6 +32,35 @@ litellm_docker_tag: v1.108.35
 # EnvironmentFile), e.g. OPENROUTER_API_KEY: sk-or-...
 litellm_env: {}
 
+# Optional postgres backing store - unlocks LiteLLM DB features (virtual
+# keys via /key/generate, teams, budgets). Default OFF: the proxy runs
+# exactly as before (master-key auth only, readiness says "Not connected").
+litellm_database_enabled: false
+litellm_database_name: litellm
+litellm_database_user: litellm
+# Empty = generated once (openssl, 32 hex chars) and stored root-only in
+# litellm_database_password_file - same pattern as the master key.
+litellm_database_password: ""
+litellm_database_password_file: "{{ litellm_config_dir }}/database_password"
+# Host as seen by the litellm proxy. Docker mode: the postgres sidecar
+# container name (joined via the dedicated network). Source mode:
+# host-local postgres - provisioned by softasap.sa_postgres when enabled
+# (or point at your external database by overriding the host/port or the
+# whole URL).
+litellm_database_host: "{{ 'litellm-postgres' if litellm_install_mode == 'docker' else 'localhost' }}"
+litellm_database_port: 5432
+litellm_database_url: "postgresql://{{ litellm_database_user }}:{{ litellm_database_password }}@{{ litellm_database_host }}:{{ litellm_database_port }}/{{ litellm_database_name }}"
+
+# Docker mode only: postgres sidecar provisioned when litellm_database_enabled.
+# (Source mode instead applies softasap.sa_postgres on the host - see
+# tasks/source.yml.)
+litellm_postgres_container_name: litellm-postgres
+litellm_postgres_image: postgres
+# Pinned major: 17-alpine (verified image, small footprint).
+litellm_postgres_tag: 17-alpine
+litellm_database_network: litellm-db
+litellm_database_volume: litellm-postgres-data
+
 # First entry of the model list doubles as the molecule acceptance model
 # (openrouter, cheapest reliable paid test model - free models were flaky).
 litellm_model_list:
@@ -48,3 +77,11 @@ litellm_litellm_settings:
 
 # source mode only: venv holding litellm[proxy].
 litellm_source_venv: /opt/litellm/venv
+# Interpreter used to build the venv. Override on hosts whose default
+# python3 breaks the DB-backed source install: prisma-client-py is
+# ARCHIVED (0.15.0 is final) and its generated client never finishes
+# importing on python 3.14+ (annotation-evaluation explosion), so
+# source+DB on py3.14 hosts needs an older interpreter (e.g. python3.13
+# from deadsnakes). The docker path ships its own pre-generated client
+# and is unaffected.
+litellm_source_python_bin: python3

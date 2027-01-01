@@ -11,6 +11,11 @@
     state: present
   become: true
 
+- name: LITELLM | Provision postgres sidecar (optional DB)
+  # Runs before the proxy so DATABASE_URL points at a healthy postgres.
+  ansible.builtin.include_tasks: postgres.yml
+  when: litellm_database_enabled | bool
+
 - name: LITELLM | Run litellm container
   community.docker.docker_container:
     name: "{{ litellm_container_name }}"
@@ -20,7 +25,10 @@
       - "{{ litellm_bind_address }}:{{ litellm_port }}:4000"
     volumes:
       - "{{ litellm_config_file }}:/app/config.yaml:ro"
-    env: "{{ {'LITELLM_MASTER_KEY': litellm_master_key} | combine(litellm_env) }}"
+    env: "{{ {'LITELLM_MASTER_KEY': litellm_master_key} | combine(litellm_env) | combine({'DATABASE_URL': litellm_database_url} if litellm_database_enabled | bool else {}) }}"
+    # DB mode: attach to the sidecar's network (host = postgres container
+    # name). No-DB mode: omit -> default bridge, byte-identical to before.
+    networks: "{{ [{'name': litellm_database_network}] if litellm_database_enabled | bool else omit }}"
     restart_policy: unless-stopped
     healthcheck:
       test: ["CMD-SHELL", "python3 -c 'import urllib.request; urllib.request.urlopen(\"http://127.0.0.1:4000/health/liveliness\", timeout=5)'"]

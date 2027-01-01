@@ -22,7 +22,7 @@ driver:
 # wheels are unverified. Distinct instance names avoid clashes with other
 # roles' concurrent molecule runs on this host.
 platforms:
-  - name: sa_litellm-default-ubuntu2404
+  - name: sa-litellm-default-ubuntu2404
     box: cloud-image/ubuntu-24.04
     memory: 2048
     cpus: 2
@@ -30,7 +30,7 @@ platforms:
       - network_name: private_network
         type: dhcp
         auto_config: true
-  - name: sa_litellm-default-debian13
+  - name: sa-litellm-default-debian13
     box: debian/trixie64
     memory: 2048
     cpus: 2
@@ -46,9 +46,9 @@ provisioner:
     name: default
   inventory:
     host_vars:
-      sa_litellm-default-ubuntu2404:
+      sa-litellm-default-ubuntu2404:
         role_under_test: ${MOLECULE_TEST_ROLE:-role_under_test}
-      sa_litellm-default-debian13:
+      sa-litellm-default-debian13:
         role_under_test: ${MOLECULE_TEST_ROLE:-role_under_test}
   config_options:
     defaults:

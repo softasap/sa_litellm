@@ -21,6 +21,23 @@ molecule-docker:
 	ansible-galaxy collection install community.docker
 	MOLECULE_TEST_ROLE=$(notdir $(CURDIR)) poetry run molecule test -s docker
 
+# DB scenario (nested docker + postgres sidecar, Ubuntu 26.04): proves
+# virtual-key creation + usage with the database enabled. Real upstream
+# call only when OPENROUTER_API_KEY is in the runner env. Sequence docker
+# scenarios — never run molecule docker runs in parallel on this host.
+molecule-docker-db:
+	ansible-galaxy collection install community.docker
+	MOLECULE_TEST_ROLE=$(notdir $(CURDIR)) poetry run molecule test -s db
+
+# DB scenario for the NATIVE install path (source-mode litellm under
+# systemd + host-local postgres via the softasap.sa_postgres role, pinned
+# to the local sibling through the scenario roles symlink). Ubuntu 26.04
+# docker-driver instance (real systemd via the safe cgroup recipe); no
+# nested docker involved. Community.postgresql collection comes from
+# molecule/requirements.yml (galaxy dependency step).
+molecule-docker-db-native:
+	MOLECULE_TEST_ROLE=$(notdir $(CURDIR)) poetry run molecule test -s db-native
+
 # Pre-push gate: workflows disabled through inactivity never run on push.
 workflows-enable:
 	gh workflow enable ci.yml -R softasap/$(notdir $(CURDIR)) || true

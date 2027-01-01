@@ -60,6 +60,59 @@
       become: true
       no_log: true
 
+- name: LITELLM | Database password
+  when: litellm_database_enabled | bool
+  # Only when the optional database is on: generate once, store root-only,
+  # reuse on re-runs - mirrors the master key block above.
+  block:
+    - name: LITELLM | Check for an existing database password file
+      ansible.builtin.stat:
+        path: "{{ litellm_database_password_file }}"
+      become: true
+      register: litellm_db_password_stat
+
+    - name: LITELLM | Reuse stored database password
+      ansible.builtin.slurp:
+        src: "{{ litellm_database_password_file }}"
+      register: litellm_db_password_stored
+      become: true
+      no_log: true
+      when:
+        - litellm_database_password | length == 0
+        - litellm_db_password_stat.stat.exists
+
+    - name: LITELLM | Adopt stored database password
+      ansible.builtin.set_fact:
+        litellm_database_password: "{{ litellm_db_password_stored.content | b64decode | trim }}"
+      no_log: true
+      when: litellm_db_password_stored.content is defined
+
+    - name: LITELLM | Generate database password when none provided
+      ansible.builtin.command: openssl rand -hex 16
+      register: litellm_db_password_generated
+      changed_when: false
+      become: true
+      no_log: true
+      when:
+        - litellm_database_password | length == 0
+        - not litellm_db_password_stat.stat.exists
+
+    - name: LITELLM | Adopt generated database password
+      ansible.builtin.set_fact:
+        litellm_database_password: "{{ litellm_db_password_generated.stdout }}"
+      no_log: true
+      when: litellm_db_password_generated.stdout is defined
+
+    - name: LITELLM | Store database password for retrieval
+      ansible.builtin.copy:
+        dest: "{{ litellm_database_password_file }}"
+        content: "{{ litellm_database_password }}\n"
+        owner: root
+        group: root
+        mode: "0600"
+      become: true
+      no_log: true
+
 - name: LITELLM | Render config
   ansible.builtin.template:
     src: config.yaml.j2

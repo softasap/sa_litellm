@@ -15,16 +15,86 @@
 
 - name: LITELLM | Create litellm virtualenv
   ansible.builtin.command:
-    cmd: python3 -m venv "{{ litellm_source_venv }}"
+    cmd: "{{ litellm_source_python_bin }} -m venv {{ litellm_source_venv }}"
   args:
     creates: "{{ litellm_source_venv }}/bin/activate"
   become: true
 
 - name: LITELLM | Install litellm proxy extras
   ansible.builtin.pip:
-    name: "litellm[proxy]"
+    # extra_proxy pulls the prisma CLI that setting a DATABASE_URL
+    # requires (DB-backed features). The default no-DB install stays
+    # exactly as before.
+    name: "{{ 'litellm[proxy,extra_proxy]' if litellm_database_enabled | bool else 'litellm[proxy]' }}"
     virtualenv: "{{ litellm_source_venv }}"
   become: true
+
+- name: LITELLM | Provision postgres via softasap.sa_postgres (optional DB)
+  # Host-local postgres for the non-dockerized install. Runtime-conditional
+  # include_role, NOT a meta dependency: role dependencies are unconditional
+  # (no `when` support) and the DB is opt-in. Consumers install the role
+  # from galaxy (softasap.sa-postgres) alongside this one; molecule/db-native
+  # pins the local sibling via a scenario-roles symlink.
+  ansible.builtin.include_role:
+    name: softasap.sa_postgres
+  when: litellm_database_enabled | bool
+  vars:
+    option_create_app_user: true
+    db_name: "{{ litellm_database_name }}"
+    db_user: "{{ litellm_database_user }}"
+    db_password: "{{ litellm_database_password }}"
+    # litellm connects over TCP with a password from the host itself.
+    postgres_allow_password_to_dev_network: true
+
+- name: LITELLM | Locate prisma schema (optional DB)
+  ansible.builtin.command:
+    cmd: "{{ litellm_source_venv }}/bin/python -c 'import litellm_proxy_extras, os; print(os.path.join(os.path.dirname(litellm_proxy_extras.__file__), \"schema.prisma\"))'"
+  register: litellm_prisma_schema
+  changed_when: false
+  become: true
+  when: litellm_database_enabled | bool
+
+- name: LITELLM | Generate prisma client (optional DB)
+  # litellm auto-generates at startup too, but the pip-reinstall ordering
+  # makes that flaky; generate explicitly. The generator subprocess needs
+  # the venv on PATH (it shells out to prisma-client-py).
+  ansible.builtin.command:
+    cmd: "{{ litellm_source_venv }}/bin/prisma generate --schema {{ litellm_prisma_schema.stdout }}"
+  environment:
+    # static PATH: no gather_facts dependency, venv first so the generator
+    # finds prisma-client-py
+    PATH: "{{ litellm_source_venv }}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  register: litellm_prisma_generate
+  changed_when: false
+  become: true
+  when:
+    - litellm_database_enabled | bool
+    - litellm_prisma_schema.stdout is defined and litellm_prisma_schema.stdout | length > 0
+
+- name: LITELLM | Check litellm database owner
+  community.postgresql.postgresql_query:
+    db: postgres
+    query: 'SELECT pg_get_userbyid(datdba) AS owner FROM pg_database WHERE datname = %(dbname)s'
+    named_args:
+      dbname: "{{ litellm_database_name }}"
+  register: litellm_db_owner
+  become: true
+  become_user: postgres
+  when: litellm_database_enabled | bool
+
+- name: LITELLM | Transfer database ownership to litellm (prisma needs it)
+  # sa_postgres creates the database owned by the postgres superuser;
+  # PG15+ revokes CREATE on the public schema from non-owners, so the
+  # prisma migrations litellm runs at first startup fail with
+  # ApplyMigrations errors. Ownership transfer fixes that at the root.
+  community.postgresql.postgresql_query:
+    db: postgres
+    query: 'ALTER DATABASE {{ litellm_database_name }} OWNER TO {{ litellm_database_user }}'
+  become: true
+  become_user: postgres
+  when:
+    - litellm_database_enabled | bool
+    - litellm_db_owner.query_result[0].owner != litellm_database_user
 
 - name: LITELLM | Render systemd environment file
   ansible.builtin.template:

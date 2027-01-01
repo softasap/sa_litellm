@@ -46,6 +46,33 @@
         docker_daemon_config:
           storage-driver: vfs
 
+    # docker_test skips sa_docker's own daemon-start block (it targets
+    # non-systemd containers) and relies on the apt postinst autostart —
+    # which does NOT happen on the 2604 image (docker.service left
+    # 'inactive (dead)', empty journal, verified 2026-12-31). Clear any
+    # failed state, then start socket-first — the race-free order from
+    # sa_docker's own non-docker_test path (fd:// handover wedge).
+    - name: Acceptance | Clear failed docker units (postinst race)
+      ansible.builtin.command:
+        cmd: systemctl reset-failed docker.service docker.socket
+      changed_when: false
+      failed_when: false
+      become: true
+
+    - name: Acceptance | Start docker daemon (socket first)
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        state: started
+        enabled: true
+      become: true
+      loop:
+        - docker.socket
+        - docker.service
+      register: litellm_docker_start
+      retries: 3
+      delay: 5
+      until: litellm_docker_start is successful
+
     - name: Acceptance | Check docker storage driver
       ansible.builtin.command:
         # literal go-template — Jinja-escaped, else ansible parses {{.Driver}}

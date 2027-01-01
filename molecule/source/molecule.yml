@@ -17,21 +17,27 @@ driver:
   # Defaults to true - but that can cause issues with multiple machines
   parallel: false
   default_box: 'cloud-image/ubuntu-24.04'
-# Matrix scoped to Debian family: the systemd source install is Debian-family
-# oriented (apt python3-venv) and litellm[proxy] musl wheels are unverified.
-# Alpine is skipped; distinct instance names avoid clashes with other roles'
-# concurrent molecule runs on this host.
+# Ubuntu 26.04 ONLY (standing directive for this role's scenarios):
+# single platform, cloud-image 26.04 box.
+# respect historical role name with dash
+role_name_check: 1
+driver:
+  name: vagrant
+  provider:
+    # libvirt (KVM/QEMU) is the default provider. Any other vagrant-supported
+    # provider (virtualbox, parallels, vmware_desktop, ...) can be used here.
+    name: libvirt
+  # Run vagrant up with --provision.
+  # Defaults to --no-provision)
+  provision: false
+  cachier: machine
+  # If set to false, set VAGRANT_NO_PARALLEL to '1'
+  # Defaults to true - but that can cause issues with multiple machines
+  parallel: false
+  default_box: 'cloud-image/ubuntu-26.04'
 platforms:
-  - name: sa_litellm-source-ubuntu2404
-    box: cloud-image/ubuntu-24.04
-    memory: 2048
-    cpus: 2
-    interfaces:
-      - network_name: private_network
-        type: dhcp
-        auto_config: true
-  - name: sa_litellm-source-debian13
-    box: debian/trixie64
+  - name: sa-litellm-source-ubuntu2604
+    box: cloud-image/ubuntu-26.04
     memory: 2048
     cpus: 2
     interfaces:
@@ -46,9 +52,7 @@ provisioner:
     name: source
   inventory:
     host_vars:
-      sa_litellm-source-ubuntu2404:
-        role_under_test: ${MOLECULE_TEST_ROLE:-role_under_test}
-      sa_litellm-source-debian13:
+      sa-litellm-source-ubuntu2604:
         role_under_test: ${MOLECULE_TEST_ROLE:-role_under_test}
   config_options:
     defaults:
