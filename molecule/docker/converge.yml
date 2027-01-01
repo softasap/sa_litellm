@@ -104,6 +104,15 @@
     # space left on device" — see the workflow's disk-cleanup step for the
     # real headroom fix). On a fresh nested daemon this frees ~nothing;
     # it only pays off when a previous run left store residue.
+    # docker_prune needs requests on the target python; the role's
+    # python3-docker install only happens later inside the role, so the
+    # scenario provides the lib itself.
+    - name: Acceptance | Install python3-requests (docker_prune dependency)
+      ansible.builtin.apt:
+        name: python3-requests
+        state: present
+      become: true
+
     - name: Acceptance | Prune the nested docker store
       community.docker.docker_prune:
         images: true
