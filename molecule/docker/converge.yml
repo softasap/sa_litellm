@@ -107,7 +107,7 @@
     - name: Acceptance | Prune the nested docker store
       community.docker.docker_prune:
         images: true
-        build: true
+        builder_cache: true
       become: true
 
   tasks:
